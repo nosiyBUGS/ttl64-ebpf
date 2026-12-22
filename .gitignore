@@ -1,0 +1,11 @@
+# Extracted Zig toolchain (use tools/zig-0.15.2.zip)
+tools/zig-0.15.2/
+
+# Local temp files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# Zig archive is attached to the GitHub Release (use tools/fetch-zig.ps1)
+tools/zig-0.15.2.zip

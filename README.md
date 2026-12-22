@@ -1,0 +1,337 @@
+# OnePlus PGZ110 TTL64 eBPF
+
+把已 root 的 OnePlus PGZ110（MediaTek，`ccmni*` 蜂窝接口）在**热点 / USB 共享转发**时发出的 IPv4 TTL 和 IPv6 Hop Limit 统一改写为 **64** 的 Magisk eBPF 模块与完整源码。
+
+> 适用场景：手机本身用蜂窝上网，同时开热点给另一台设备；另一台设备的流量经手机转发后，在运营商出口看到的是 TTL 64，而不是 63。
+
+---
+
+## 1. 问题背景
+
+测试机为 OnePlus PGZ110，已 root + Magisk，蜂窝接口为 raw-IP 的 `ccmni0` / `ccmni1`。
+
+- 热点客户端发出的 IPv4 包 TTL 为 64。
+- 经过 Android 转发时内核会把 TTL 减 1，所以离开手机时变成 63。
+- 目标是把**所有经过手机 `ccmni*` 出口的 IPv4 TTL / IPv6 Hop Limit 都改为 64**，并且 IPv4 头校验和保持正确。
+
+### 为什么不用 iptables / tc pedit
+
+在这台机器上：
+
+- `iptables` 没有 TTL target；
+- `tc` 是 `iproute2-ss171113`，没有 libelf，且 `pedit` 不可用；
+- 因此改用 **eBPF tc egress classifier**，只依赖内核 BPF 和 `tc` 的 `object-pinned` 功能。
+
+---
+
+## 2. 方案概览
+
+```
+热点客户端 / USB 共享流量
+        │
+        ▼
+   Android 转发 (TTL -1)
+        │
+        ▼
+   ccmni* egress qdisc clsact
+        │
+        ▼
+   tc filter pref 49160 bpf da object-pinned /sys/fs/bpf/ttl64
+        │
+        ├─ IPv4: offset 8 (TTL) = 64
+        │        bpf_l3_csum_replace() 增量修正 IPv4 头校验和
+        │
+        └─ IPv6: offset 7 (Hop Limit) = 64
+        │
+        ▼
+   运营商出口看到 TTL / Hop Limit = 64
+```
+
+### eBPF 程序
+
+`src/make_ttl64_bpf.py` 用纯 Python 生成一个最小 eBPF ELF（不需要 clang / libbpf）：
+
+- 读取包首字节判断 IP 版本；
+- IPv4：
+  - 用 `bpf_skb_load_bytes(ctx, 8, ...)` 读取旧的 `TTL + protocol` 16 位字；
+  - 用 `bpf_skb_store_bytes(ctx, 8, ...)` 把 TTL 写成 64；
+  - 用 `bpf_l3_csum_replace(ctx, 10, old_word, new_word, 2)` 增量更新 IPv4 头校验和；
+- IPv6：
+  - 用 `bpf_skb_store_bytes(ctx, 7, ...)` 把 Hop Limit 写成 64；
+- 返回 `TC_ACT_OK`，不丢包。
+
+当前程序 51 条指令，`src/ttl64.o` 为生成结果。
+
+### Loader
+
+`src/ttl64_loader.c` 是静态 aarch64 小程序：
+
+1. `setrlimit(RLIMIT_MEMLOCK, RLIM_INFINITY)`  
+   这台内核 5.10 上，如果不提升 memlock，`BPF_PROG_LOAD` / `BPF_MAP_CREATE` 会返回 `EPERM`。
+2. 通过 `bpf()` 系统调用执行 `BPF_PROG_LOAD`，程序类型 `BPF_PROG_TYPE_SCHED_CLS`；
+3. 执行 `BPF_OBJ_PIN`，pin 到 `/sys/fs/bpf/ttl64`。
+
+### tc 挂载
+
+```sh
+tc qdisc add dev ccmni1 clsact
+tc filter add dev ccmni1 egress pref 49160 bpf da object-pinned /sys/fs/bpf/ttl64
+```
+
+`pref 49160` 是自定义优先级，避免与厂商已有 filter 冲突。
+
+### Magisk 模块
+
+`module/` 是可直接放到 `/data/adb/modules/ttl64_ebpf/` 的模块：
+
+- `module.prop`：模块信息；
+- `service.sh`：开机后循环检查，每 2 秒巡检一次；
+- `ttl64_loader`：静态 aarch64 loader；
+- `uninstall.sh`：删除本模块的 egress filter、停止服务循环、unpin 程序。
+
+`service.sh` 只对 `operstate=up` 的 `ccmni[0-9]*` 接口挂载，不会删除厂商原有的 ingress filter。
+
+---
+
+## 3. 关键坑：为什么热点一开始还是 63
+
+实测发现：
+
+- `ccmni1` 从 down 变 up / 接口重建后，qdisc 会被重置回 `mq`；
+- 之前挂上去的 `clsact` 和 `pref 49160` filter 会一起消失；
+- 如果没有后台循环重新挂载，热点客户端流量又会以 TTL 63 出去。
+
+所以 **只加载一次不够**，必须让 `service.sh` 常驻循环：
+
+```sh
+while true; do
+    ensure_pinned
+    for p in /sys/class/net/ccmni[0-9]*; do
+        ensure_filter "${p##*/}"
+    done
+    sleep 2
+done
+```
+
+`ensure_filter()` 会先检查接口是否 `operstate=up`，再检查 `clsact` 和 `pref 49160`，缺什么补什么。
+
+---
+
+## 4. 验证结果
+
+在测试机上验证：
+
+### 4.1 手机自身经 ccmni1 发包
+
+```sh
+ping -I ccmni1 -t 100 -c 1 223.5.5.5
+```
+
+同时用 `tcpdump -i ccmni1 -n -v` 抓包：
+
+- 发出的包 TTL = 64（原始 `ping -t 100` 被改写）；
+- IPv4 头校验和正确。
+
+### 4.2 热点客户端转发流量
+
+另一台手机连接热点后：
+
+- 在 `ap0` 上看到客户端 `192.168.190.56` 的原始出站包 TTL = 64；
+- 在 `ccmni1` 上抓到匹配该客户端流量的出站包共 117 个，TTL **全部为 64**；
+- 同时观察到客户端与外部服务器的 TCP/TLS 数据往返，说明 NAT、转发、DNS 链路正常，不只是改了 TTL。
+
+### 4.3 IPv6
+
+IPv6 Hop Limit 改写路径已实现（offset 7 写 64），但测试时蜂窝接口没有可用的全局 IPv6 地址，**尚未在真实 IPv6 蜂窝流量上抓包验证**。
+
+---
+
+## 5. 安装
+
+### 前置条件
+
+- OnePlus PGZ110 或同类 MediaTek 机型；
+- 已 root，Magisk 可用；
+- 内核支持 eBPF、`BPF_PROG_TYPE_SCHED_CLS`、`tc clsact`；
+- `/sys/fs/bpf` 已挂载；
+- `tc` 支持 `object-pinned`（本机为 `iproute2-ss171113`）。
+
+### 安装步骤
+
+```sh
+# 1. 推送到手机临时目录
+adb push module /data/local/tmp/ttl64_ebpf
+
+# 2. 复制到 Magisk 模块目录
+adb shell su -c "cp -r /data/local/tmp/ttl64_ebpf /data/adb/modules/ttl64_ebpf"
+
+# 3. 权限和 SELinux context
+adb shell su -c "chmod 755 /data/adb/modules/ttl64_ebpf/service.sh /data/adb/modules/ttl64_ebpf/uninstall.sh /data/adb/modules/ttl64_ebpf/ttl64_loader"
+adb shell su -c "chcon -R u:object_r:system_file:s0 /data/adb/modules/ttl64_ebpf"
+
+# 4. 重启手机，让 Magisk 执行 service.sh
+adb reboot
+```
+
+如果不想立刻重启，也可以手动拉起一次：
+
+```sh
+adb shell su -c "nohup sh /data/adb/modules/ttl64_ebpf/service.sh >/dev/null 2>&1 &"
+```
+
+### 安装后检查
+
+```sh
+adb shell su -c "tc qdisc show dev ccmni1"
+adb shell su -c "tc filter show dev ccmni1 egress"
+adb shell su -c "cat /data/local/tmp/ttl64_ebpf.pid"
+adb shell su -c "cat /data/local/tmp/ttl64_ebpf.log"
+```
+
+期望看到：
+
+```text
+qdisc clsact ffff: parent ffff:fff1
+filter protocol all pref 49160 bpf chain 0
+filter protocol all pref 49160 bpf chain 0 handle 0x1 ttl64:[*fsobj] direct-action not_in_hw id ... tag ... jited
+```
+
+### 关于旧的 ttl65 模块
+
+如果手机上还装有旧的 TTL=65 方案，请确保它已禁用，避免互相覆盖：
+
+```sh
+adb shell su -c "touch /data/adb/modules/ttl65/disable"
+```
+
+---
+
+## 6. 测试脚本
+
+手机端：
+
+```sh
+adb push scripts/test_ccmni_ttl.sh /data/local/tmp/test_ccmni_ttl.sh
+adb shell su -c "chmod 755 /data/local/tmp/test_ccmni_ttl.sh"
+adb shell su -c "sh /data/local/tmp/test_ccmni_ttl.sh ccmni1 223.5.5.5"
+```
+
+脚本会抓 `ccmni1` 上 3 个包，同时用 `ping -I ccmni1 -t 100` 发包；观察抓到的出站包 TTL 是否为 64。
+
+---
+
+## 7. 编译
+
+### 工具链
+
+- **Zig 0.15.2**（交叉编译静态 aarch64 loader）
+  - 压缩包：GitHub Release `v1.0.0` 附件 `zig-0.15.2.zip`（也可用 `tools/fetch-zig.ps1` 自动下载到 `tools/zig-0.15.2.zip`）
+  - 来源：`https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip`
+  - SHA-256：`3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c`
+  - 许可证：`tools/zig-0.15.2.LICENSE`
+- **Python 3.12.10**（生成 eBPF ELF，无第三方依赖）
+- 平台：Windows（PowerShell）；Linux/macOS 可用 `scripts/build.sh`
+
+### 编译命令
+
+```sh
+# 1. 生成 eBPF ELF（51 条指令）
+python src/make_ttl64_bpf.py src/ttl64.o
+
+# 2. 交叉编译静态 aarch64 loader
+zig cc -target aarch64-linux-musl -static -Os -s \
+    -o module/ttl64_loader src/ttl64_loader.c
+```
+
+`src/ttl64_loader.c` 内嵌了与 `make_ttl64_bpf.py` 一致的 51 条指令；需要重新生成 C 数组时可执行：
+
+```sh
+python src/make_ttl64_bpf.py src/ttl64.o --c
+```
+
+### 一键构建
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1
+```
+
+```sh
+# Linux / macOS，需要 zig 和 python3 在 PATH 中
+sh scripts/build.sh
+```
+
+Windows 构建脚本会自动解压 `tools/zig-0.15.2.zip`（如果尚未解压）；压缩包不存在时会调用 `tools/fetch-zig.ps1` 自动下载并校验 SHA-256。
+
+### 当前产物哈希
+
+```text
+src/ttl64.o                 3D235D5F1D617B4AC92EEC9D45F2C31B89DD4BEDC6CEBFCBB7FA759F4862E5C4
+module/ttl64_loader         A9B827205A35F8BF909CC05524A73EB3C021F5E06DD1BEA7ADADB033F072B006
+tools/zig-0.15.2.zip        3A0ED1E8799A2F8CE2A6E6290A9FF22E6906F8227865911FB7DDEDC3CC14CB0C
+```
+
+---
+
+## 8. 回滚
+
+```sh
+# 方式一：禁用模块后重启
+adb shell su -c "touch /data/adb/modules/ttl64_ebpf/disable"
+adb reboot
+
+# 方式二：执行卸载脚本后重启
+adb shell su -c "sh /data/adb/modules/ttl64_ebpf/uninstall.sh"
+adb reboot
+```
+
+也可以手动删除 filter：
+
+```sh
+adb shell su -c "tc filter del dev ccmni1 egress pref 49160"
+```
+
+注意：`uninstall.sh` 只删除本模块的 egress filter 和 `/sys/fs/bpf/ttl64`，**不会删除厂商的 clsact qdisc / ingress filter**。
+
+---
+
+## 9. 目录结构
+
+```text
+ttl64-ebpf/
+├─ README.md
+├─ module/
+│  ├─ module.prop
+│  ├─ service.sh
+│  ├─ uninstall.sh
+│  └─ ttl64_loader
+├─ src/
+│  ├─ make_ttl64_bpf.py
+│  ├─ ttl64_loader.c
+│  └─ ttl64.o
+├─ scripts/
+│  ├─ build.ps1
+│  ├─ build.sh
+│  └─ test_ccmni_ttl.sh
+├─ tools/
+│  ├─ README.md
+│  ├─ fetch-zig.ps1
+│  └─ zig-0.15.2.LICENSE
+└─ .gitignore
+```
+
+---
+
+## 10. 已知限制
+
+- 只挂载 `ccmni[0-9]*` 蜂窝接口；如果手机是通过 `wlan0` 或其他接口上行，需要自行扩展 `service.sh` 的接口匹配。
+- 依赖 root、Magisk、eBPF 和 `tc clsact`；不是免 root 方案。
+- `ccmni` 接口重建后 qdisc 会被重置，服务循环最多有约 2 秒的重新挂载窗口。
+- IPv6 路径已实现但未在真实 IPv6 蜂窝流量上抓包验证。
+- 不包含 Windows 侧 TTL 配置，本仓库只处理 Android 手机出口。
+
+---
+
+## 11. 许可
+
+本项目代码可自由用于学习、研究和个人设备修改。`zig-0.15.2.zip` 为 Zig 0.15.2 官方发行包，遵循其自带的 MIT 许可证（见 `tools/zig-0.15.2.LICENSE`）。

@@ -1,0 +1,6 @@
+id=ttl64_ebpf
+name=TTL64 eBPF Egress
+version=1.0
+versionCode=1
+author=tasselh
+description=Rewrite IPv4 TTL / IPv6 Hop Limit to 64 on cellular egress (ccmni*) via an eBPF tc filter.
