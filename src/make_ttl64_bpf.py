@@ -131,6 +131,8 @@ def build_program():
     emit(mov64_reg(R8, R7))
     emit(and64_imm(R8, 0xff00))
     emit(or64_imm(R8, 64))
+    # If TTL is already 64, r8 == r7; skip store and checksum update.
+    emit(None, ('jeq_reg', 'exit', R8))
     # stack[-1] = 64
     emit(st_b(R10, -1, 64))
     # bpf_skb_store_bytes(ctx, 8, &stack[-1], 1, 0)  helper 9
@@ -151,6 +153,18 @@ def build_program():
     emit(None, ('ja', 'exit'))
 
     label('ipv6')
+    # Load old Hop Limit byte at offset 7; skip write if already 64.
+    emit(st_h(R10, -2, 0))
+    # bpf_skb_load_bytes(ctx, 7, &stack[-2], 1, 0)  helper 26
+    emit(mov64_reg(R1, R6))
+    emit(mov64_imm(R2, 7))
+    emit(mov64_reg(R3, R10))
+    emit(add64_imm(R3, -2))
+    emit(mov64_imm(R4, 1))
+    emit(mov64_imm(R5, 0))
+    emit(call(26))
+    emit(ldx_b(R7, R10, -2))
+    emit(None, ('jeq', 'exit', 64))
     # bpf_skb_store_bytes(ctx, 7, &stack[-1], 1, 0)  helper 9
     emit(mov64_reg(R1, R6))
     emit(mov64_imm(R2, 7))
@@ -174,6 +188,9 @@ def build_program():
             if kind == 'jeq':
                 _, target, imm = fix
                 raw = insn(BPF_JMP | BPF_JEQ | BPF_K, dst=R7, off=0, imm=imm)
+            elif kind == 'jeq_reg':
+                _, target, src = fix
+                raw = insn(BPF_JMP | BPF_JEQ | BPF_X, dst=R7, src=src, off=0)
             elif kind == 'ja':
                 _, target = fix
                 raw = insn(BPF_JMP | BPF_JA | BPF_K, off=0)

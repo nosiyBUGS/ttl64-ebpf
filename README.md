@@ -40,9 +40,10 @@
    tc filter pref 49160 bpf da object-pinned /sys/fs/bpf/ttl64
         │
         ├─ IPv4: offset 8 (TTL) = 64
-        │        bpf_l3_csum_replace() 增量修正 IPv4 头校验和
+        │        TTL 已是 64 → 直接放行；否则写 64 + bpf_l3_csum_replace() 修正校验和
         │
         └─ IPv6: offset 7 (Hop Limit) = 64
+                 Hop Limit 已是 64 → 直接放行；否则写 64
         │
         ▼
    运营商出口看到 TTL / Hop Limit = 64
@@ -55,13 +56,16 @@
 - 读取包首字节判断 IP 版本；
 - IPv4：
   - 用 `bpf_skb_load_bytes(ctx, 8, ...)` 读取旧的 `TTL + protocol` 16 位字；
-  - 用 `bpf_skb_store_bytes(ctx, 8, ...)` 把 TTL 写成 64；
+  - 如果 TTL 已经是 64，直接返回 `TC_ACT_OK`，不再写包、也不调用校验和 helper；
+  - 否则用 `bpf_skb_store_bytes(ctx, 8, ...)` 把 TTL 写成 64；
   - 用 `bpf_l3_csum_replace(ctx, 10, old_word, new_word, 2)` 增量更新 IPv4 头校验和；
 - IPv6：
-  - 用 `bpf_skb_store_bytes(ctx, 7, ...)` 把 Hop Limit 写成 64；
+  - 用 `bpf_skb_load_bytes(ctx, 7, ...)` 读取旧 Hop Limit；
+  - 如果已经是 64，直接返回 `TC_ACT_OK`；
+  - 否则用 `bpf_skb_store_bytes(ctx, 7, ...)` 把 Hop Limit 写成 64；
 - 返回 `TC_ACT_OK`，不丢包。
 
-当前程序 51 条指令，`src/ttl64.o` 为生成结果。
+当前程序 62 条指令，`src/ttl64.o` 为生成结果。
 
 ### Loader
 
@@ -92,6 +96,31 @@ tc filter add dev ccmni1 egress pref 49160 bpf da object-pinned /sys/fs/bpf/ttl6
 
 `service.sh` 只对 `operstate=up` 的 `ccmni[0-9]*` 接口挂载，不会删除厂商原有的 ingress filter。
 
+### Windows 端配合：初始 TTL / Hop Limit 设为 65（可选）
+
+如果热点 / USB 共享的另一端是 Windows 电脑，可以把电脑出站包的初始 TTL / Hop Limit 设为 65：电脑发出时是 65，经过手机转发一次减 1，到达 `ccmni*` egress 时正好是 64。此时 eBPF 程序会直接走 early-exit，不再执行 `store_bytes` / `bpf_l3_csum_replace`，从而减少手机端的数据面开销。
+
+需要**管理员 PowerShell**：
+
+```powershell
+Set-NetIPv4Protocol -DefaultHopLimit 65
+Set-NetIPv6Protocol -DefaultHopLimit 65
+```
+
+查看当前值：
+
+```powershell
+Get-NetIPv4Protocol | Select-Object DefaultHopLimit
+Get-NetIPv6Protocol | Select-Object DefaultHopLimit
+```
+
+说明：
+
+- 这两条命令修改的是这台 Windows 电脑所有出站 IPv4 / IPv6 包的初始跳数；Windows 默认值通常是 128。
+- 只对这台电脑自己发出的流量有效；其他设备经手机热点转发时，仍由手机端 eBPF 把 63 改写为 64。
+- 适用于电脑到手机之间只有一次转发（热点或 USB 共享）的场景；如果中间还有其他路由跳数，需要按实际跳数调整初始值。
+- 回滚到 Windows 默认值：`Set-NetIPv4Protocol -DefaultHopLimit 128`、`Set-NetIPv6Protocol -DefaultHopLimit 128`。
+
 ---
 
 ## 3. 关键坑：为什么热点一开始还是 63
@@ -120,6 +149,8 @@ done
 
 ## 4. 验证结果
 
+> 以下包含 62 条指令 early-exit 版本在手机上的实测结果。
+
 在测试机上验证：
 
 ### 4.1 手机自身经 ccmni1 发包
@@ -144,6 +175,14 @@ ping -I ccmni1 -t 100 -c 1 223.5.5.5
 ### 4.3 IPv6
 
 IPv6 Hop Limit 改写路径已实现（offset 7 写 64），但测试时蜂窝接口没有可用的全局 IPv6 地址，**尚未在真实 IPv6 蜂窝流量上抓包验证**。
+
+### 4.4 电脑初始 TTL 65 经热点转发
+
+在 Windows 电脑执行 `Set-NetIPv4Protocol -DefaultHopLimit 65` 后，从电脑 `ping 223.5.5.5`，同时在手机 `ccmni1` 上抓包：
+
+- 电脑出站包初始 TTL = 65；
+- 经手机转发后，`ccmni1` egress 抓到的 ICMP echo request TTL = 64；
+- 说明电脑端 65 + 手机端 early-exit 路径工作正常。
 
 ---
 
@@ -236,7 +275,7 @@ adb shell su -c "sh /data/local/tmp/test_ccmni_ttl.sh ccmni1 223.5.5.5"
 ### 编译命令
 
 ```sh
-# 1. 生成 eBPF ELF（51 条指令）
+# 1. 生成 eBPF ELF（62 条指令）
 python src/make_ttl64_bpf.py src/ttl64.o
 
 # 2. 交叉编译静态 aarch64 loader
@@ -244,7 +283,7 @@ zig cc -target aarch64-linux-musl -static -Os -s \
     -o module/ttl64_loader src/ttl64_loader.c
 ```
 
-`src/ttl64_loader.c` 内嵌了与 `make_ttl64_bpf.py` 一致的 51 条指令；需要重新生成 C 数组时可执行：
+`src/ttl64_loader.c` 内嵌了与 `make_ttl64_bpf.py` 一致的 62 条指令；需要重新生成 C 数组时可执行：
 
 ```sh
 python src/make_ttl64_bpf.py src/ttl64.o --c
@@ -267,8 +306,8 @@ Windows 构建脚本会自动解压 `tools/zig-0.15.2.zip`（如果尚未解压�
 ### 当前产物哈希
 
 ```text
-src/ttl64.o                 3D235D5F1D617B4AC92EEC9D45F2C31B89DD4BEDC6CEBFCBB7FA759F4862E5C4
-module/ttl64_loader         A9B827205A35F8BF909CC05524A73EB3C021F5E06DD1BEA7ADADB033F072B006
+src/ttl64.o                 A191DD4D0FEEC22511B65270A2567D26084E90FD1CB39B953C36C7A6F9B661BB
+module/ttl64_loader         1E5EF2B72B490DC90B02991DAB442526F048B6A1EF429C2A57C9124EF22FAAB5
 tools/zig-0.15.2.zip        3A0ED1E8799A2F8CE2A6E6290A9FF22E6906F8227865911FB7DDEDC3CC14CB0C
 ```
 
@@ -329,7 +368,7 @@ ttl64-ebpf/
 - 依赖 root、Magisk、eBPF 和 `tc clsact`；不是免 root 方案。
 - `ccmni` 接口重建后 qdisc 会被重置，服务循环最多有约 2 秒的重新挂载窗口。
 - IPv6 路径已实现但未在真实 IPv6 蜂窝流量上抓包验证。
-- 不包含 Windows 侧 TTL 配置，本仓库只处理 Android 手机出口。
+- 核心只处理 Android 手机出口；Windows 端 65 设置是可选配合项，本仓库不会自动修改 Windows 配置。
 
 ---
 
