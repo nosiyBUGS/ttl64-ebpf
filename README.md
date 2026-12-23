@@ -90,11 +90,13 @@ tc filter add dev ccmni1 egress pref 49160 bpf da object-pinned /sys/fs/bpf/ttl6
 `module/` 是可直接放到 `/data/adb/modules/ttl64_ebpf/` 的模块：
 
 - `module.prop`：模块信息；
-- `service.sh`：开机后循环检查，每 2 秒巡检一次；
+- `service.sh`：开机后循环检查，每 2 秒巡检一次；记录启动/退出/filter 挂载日志，并防止重复实例；
 - `ttl64_loader`：静态 aarch64 loader；
 - `uninstall.sh`：删除本模块的 egress filter、停止服务循环、unpin 程序。
 
 `service.sh` 只对 `operstate=up` 的 `ccmni[0-9]*` 接口挂载，不会删除厂商原有的 ingress filter。
+
+`service.sh` 会忽略过期的 PID 文件；如果记录到的 PID 仍然是存活的 `ttl64_ebpf/service.sh` 进程，新实例会直接退出，避免重复循环。运行日志写入 `/data/local/tmp/ttl64_ebpf.log`，包含服务启动/退出、eBPF 程序加载、`clsact` 创建以及 `pref 49160` filter 挂载/重挂的结果。
 
 ### Windows 端配合：初始 TTL / Hop Limit 设为 65（可选）
 
@@ -213,11 +215,13 @@ adb shell su -c "chcon -R u:object_r:system_file:s0 /data/adb/modules/ttl64_ebpf
 adb reboot
 ```
 
-如果不想立刻重启，也可以手动拉起一次：
+如果不想立刻重启，也可以手动拉起一次。请使用 `setsid` 让服务脱离 ADB 会话；不要用普通 `nohup ... &`，否则 ADB 断开时可能被一起清理：
 
 ```sh
-adb shell su -c "nohup sh /data/adb/modules/ttl64_ebpf/service.sh >/dev/null 2>&1 &"
+adb shell su -c "setsid sh /data/adb/modules/ttl64_ebpf/service.sh </dev/null >/dev/null 2>&1 &"
 ```
+
+正常重启后由 Magisk 自动执行 `service.sh`，不需要手动启动；如果已有实例在运行，重复启动会被脚本拒绝。
 
 ### 安装后检查
 
@@ -235,6 +239,16 @@ qdisc clsact ffff: parent ffff:fff1
 filter protocol all pref 49160 bpf chain 0
 filter protocol all pref 49160 bpf chain 0 handle 0x1 ttl64:[*fsobj] direct-action not_in_hw id ... tag ... jited
 ```
+
+如果 `tc filter show dev ccmni1 egress` 为空，先查看日志和 PID：
+
+```sh
+adb shell su -c "cat /data/local/tmp/ttl64_ebpf.log"
+adb shell su -c "cat /data/local/tmp/ttl64_ebpf.pid"
+adb shell su -c "tc filter show dev ccmni1 egress"
+```
+
+确认服务进程不在后，再用上面的 `setsid` 命令拉起，或直接重启手机让 Magisk 接管。
 
 ### 关于旧的 ttl65 模块
 

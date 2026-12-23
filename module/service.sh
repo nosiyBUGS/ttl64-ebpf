@@ -11,16 +11,38 @@ LOG=/data/local/tmp/ttl64_ebpf.log
 PIDFILE=/data/local/tmp/ttl64_ebpf.pid
 PREF=49160
 
-echo $$ > "$PIDFILE" 2>/dev/null
-
 log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null
 }
 
+on_exit() {
+    code=$1
+    cur=$(cat "$PIDFILE" 2>/dev/null)
+    [ "$cur" = "$$" ] && rm -f "$PIDFILE"
+    log_msg "service exited pid=$$ code=$code"
+}
+trap 'on_exit $?' 0
+trap '' HUP
+
+# Single-instance guard: ignore stale PID files, but refuse to start a second
+# loop when the recorded PID is still a live ttl64_ebpf/service.sh process.
+oldpid=$(cat "$PIDFILE" 2>/dev/null)
+if [ -n "$oldpid" ] && [ "$oldpid" != "$$" ] && [ -r "/proc/$oldpid/cmdline" ]; then
+    if grep -aq 'ttl64_ebpf/service.sh' "/proc/$oldpid/cmdline" 2>/dev/null; then
+        log_msg "another instance is already running pid=$oldpid; exit pid=$$"
+        exit 0
+    fi
+fi
+
+echo $$ > "$PIDFILE" 2>/dev/null
+log_msg "service started pid=$$"
+
 ensure_pinned() {
     [ -e "$BPF_PIN" ] && return 0
     if [ -x "$LOADER" ]; then
-        if ! "$LOADER" "$BPF_PIN" >> "$LOG" 2>&1; then
+        if "$LOADER" "$BPF_PIN" >> "$LOG" 2>&1; then
+            log_msg "loaded eBPF program to $BPF_PIN"
+        else
             log_msg "loader failed"
         fi
     else
@@ -33,10 +55,18 @@ ensure_filter() {
     [ -e "/sys/class/net/$dev" ] || return 0
     [ "$(cat "/sys/class/net/$dev/operstate" 2>/dev/null)" = "up" ] || return 0
     if ! "$TC" qdisc show dev "$dev" 2>/dev/null | grep -q 'clsact'; then
-        "$TC" qdisc add dev "$dev" clsact >> "$LOG" 2>&1
+        if "$TC" qdisc add dev "$dev" clsact >> "$LOG" 2>&1; then
+            log_msg "added clsact qdisc on $dev"
+        else
+            log_msg "failed to add clsact qdisc on $dev"
+        fi
     fi
     if ! "$TC" filter show dev "$dev" egress 2>/dev/null | grep -q "pref $PREF"; then
-        "$TC" filter add dev "$dev" egress pref "$PREF" bpf da object-pinned "$BPF_PIN" >> "$LOG" 2>&1
+        if "$TC" filter add dev "$dev" egress pref "$PREF" bpf da object-pinned "$BPF_PIN" >> "$LOG" 2>&1; then
+            log_msg "attached filter pref $PREF on $dev"
+        else
+            log_msg "failed to attach filter pref $PREF on $dev"
+        fi
     fi
 }
 
