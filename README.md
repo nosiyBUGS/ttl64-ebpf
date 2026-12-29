@@ -91,6 +91,7 @@ tc filter add dev ccmni1 egress pref 49160 bpf da object-pinned /sys/fs/bpf/ttl6
 
 - `module.prop`：模块信息；
 - `service.sh`：开机后循环检查，每 2 秒巡检一次；记录启动/退出/filter 挂载日志，并防止重复实例；
+- `action.sh`：Magisk 模块卡片“操作”按钮脚本，一键重启 TTL64 服务并输出当前 PID / filter 状态；
 - `ttl64_loader`：静态 aarch64 loader；
 - `uninstall.sh`：删除本模块的 egress filter、停止服务循环、unpin 程序。
 
@@ -208,7 +209,7 @@ adb push module /data/local/tmp/ttl64_ebpf
 adb shell su -c "cp -r /data/local/tmp/ttl64_ebpf /data/adb/modules/ttl64_ebpf"
 
 # 3. 权限和 SELinux context
-adb shell su -c "chmod 755 /data/adb/modules/ttl64_ebpf/service.sh /data/adb/modules/ttl64_ebpf/uninstall.sh /data/adb/modules/ttl64_ebpf/ttl64_loader"
+adb shell su -c "chmod 755 /data/adb/modules/ttl64_ebpf/service.sh /data/adb/modules/ttl64_ebpf/action.sh /data/adb/modules/ttl64_ebpf/uninstall.sh /data/adb/modules/ttl64_ebpf/ttl64_loader"
 adb shell su -c "chcon -R u:object_r:system_file:s0 /data/adb/modules/ttl64_ebpf"
 
 # 4. 重启手机，让 Magisk 执行 service.sh
@@ -222,6 +223,20 @@ adb shell su -c "setsid sh /data/adb/modules/ttl64_ebpf/service.sh </dev/null >/
 ```
 
 正常重启后由 Magisk 自动执行 `service.sh`，不需要手动启动；如果已有实例在运行，重复启动会被脚本拒绝。
+
+### 手机端一键重启服务
+
+没有电脑 / ADB / AI 排查时，可以直接在手机 Magisk App 里操作：
+
+1. 打开 Magisk App；
+2. 进入“模块”页面；
+3. 在 **TTL64 eBPF Egress** 模块卡片上点“操作”按钮。
+
+`action.sh` 会停止旧服务、用 `setsid` 重新拉起 `service.sh`，并在弹窗中显示新的 PID、当前已挂载 filter 的 `ccmni*` 接口以及最近几行日志。也可以手动执行同样的操作：
+
+```sh
+adb shell su -c "sh /data/adb/modules/ttl64_ebpf/action.sh"
+```
 
 ### 安装后检查
 
@@ -356,6 +371,7 @@ ttl64-ebpf/
 ├─ README.md
 ├─ module/
 │  ├─ module.prop
+│  ├─ action.sh
 │  ├─ service.sh
 │  ├─ uninstall.sh
 │  └─ ttl64_loader
