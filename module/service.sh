@@ -53,7 +53,13 @@ ensure_pinned() {
 ensure_filter() {
     dev=$1
     [ -e "/sys/class/net/$dev" ] || return 0
-    [ "$(cat "/sys/class/net/$dev/operstate" 2>/dev/null)" = "up" ] || return 0
+    # Some cellular links (e.g. ccmni0) report operstate=unknown while IFF_UP
+    # (flags bit 0) is set and the link is usable. Require IFF_UP rather than
+    # operstate=up, so operstate=unknown links are not skipped and truly down
+    # interfaces (flags without bit 0) are not touched.
+    flags=$(cat "/sys/class/net/$dev/flags" 2>/dev/null)
+    [ -n "$flags" ] || return 0
+    [ $((flags & 1)) -eq 1 ] || return 0
     if ! "$TC" qdisc show dev "$dev" 2>/dev/null | grep -q 'clsact'; then
         if "$TC" qdisc add dev "$dev" clsact >> "$LOG" 2>&1; then
             log_msg "added clsact qdisc on $dev"

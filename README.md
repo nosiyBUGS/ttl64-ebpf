@@ -94,7 +94,7 @@ tc filter add dev ccmni1 egress pref 49160 bpf da object-pinned /sys/fs/bpf/ttl6
 - `ttl64_loader`：静态 aarch64 loader；
 - `uninstall.sh`：删除本模块的 egress filter、停止服务循环、unpin 程序。
 
-`service.sh` 只对 `operstate=up` 的 `ccmni[0-9]*` 接口挂载，不会删除厂商原有的 ingress filter。
+`service.sh` 只对 `flags` 中 `IFF_UP`（bit 0）已置位的 `ccmni[0-9]*` 接口挂载，不会删除厂商原有的 ingress filter。这里不依赖 `operstate=up`，因为本机 `ccmni0` 在可用时仍报告 `operstate=unknown`（`flags=0x81`，含 `IFF_UP`），真正 down 的接口则是 `flags=0x80`。
 
 `service.sh` 会忽略过期的 PID 文件；如果记录到的 PID 仍然是存活的 `ttl64_ebpf/service.sh` 进程，新实例会直接退出，避免重复循环。运行日志写入 `/data/local/tmp/ttl64_ebpf.log`，包含服务启动/退出、eBPF 程序加载、`clsact` 创建以及 `pref 49160` filter 挂载/重挂的结果。
 
@@ -145,7 +145,7 @@ while true; do
 done
 ```
 
-`ensure_filter()` 会先检查接口是否 `operstate=up`，再检查 `clsact` 和 `pref 49160`，缺什么补什么。
+`ensure_filter()` 会先检查接口是否存在且 `flags` 的 `IFF_UP` 位已置位（不使用 `operstate=up`，避免遗漏 `operstate=unknown` 的 `ccmni0`），再检查 `clsact` 和 `pref 49160`，缺什么补什么。
 
 ---
 
